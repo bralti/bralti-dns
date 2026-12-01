@@ -52,12 +52,12 @@ void service_main(int argc __attribute__((unused)),
                   char *argv[] __attribute__((unused)))
 {
     ServiceStatus.dwServiceType = SERVICE_WIN32_OWN_PROCESS; 
-    ServiceStatus.dwCurrentState = SERVICE_RUNNING;
-    ServiceStatus.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+    ServiceStatus.dwCurrentState = SERVICE_START_PENDING;
+    ServiceStatus.dwControlsAccepted = 0;
     ServiceStatus.dwWin32ExitCode = 0;
     ServiceStatus.dwServiceSpecificExitCode = 0;
     ServiceStatus.dwCheckPoint = 1;
-    ServiceStatus.dwWaitHint = 0;
+    ServiceStatus.dwWaitHint = 5000;
 
     hStatus = RegisterServiceCtrlHandler(
         SERVICE_NAME,
@@ -73,8 +73,25 @@ void service_main(int argc __attribute__((unused)),
     // Calling main with saved argc & argv
     ServiceStatus.dwWin32ExitCode = (DWORD)main(service_argc, service_argv);
     ServiceStatus.dwCurrentState  = SERVICE_STOPPED;
+    ServiceStatus.dwControlsAccepted = 0;
+    ServiceStatus.dwCheckPoint = 0;
+    ServiceStatus.dwWaitHint = 0;
     SetServiceStatus(hStatus, &ServiceStatus);
     return;
+}
+
+void service_report_running(void)
+{
+    if (hStatus == (SERVICE_STATUS_HANDLE)0)
+    {
+        return;
+    }
+
+    ServiceStatus.dwCurrentState = SERVICE_RUNNING;
+    ServiceStatus.dwControlsAccepted = SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN;
+    ServiceStatus.dwCheckPoint = 0;
+    ServiceStatus.dwWaitHint = 0;
+    SetServiceStatus(hStatus, &ServiceStatus);
 }
 
 // Control handler function
@@ -84,13 +101,21 @@ void service_controlhandler(DWORD request)
     {
         case SERVICE_CONTROL_STOP:
         case SERVICE_CONTROL_SHUTDOWN:
-            deinit_all();
             ServiceStatus.dwWin32ExitCode = 0;
-            ServiceStatus.dwCurrentState  = SERVICE_STOPPED;
+            ServiceStatus.dwCurrentState  = SERVICE_STOP_PENDING;
+            ServiceStatus.dwControlsAccepted = 0;
+            ServiceStatus.dwCheckPoint = 1;
+            ServiceStatus.dwWaitHint = 5000;
+            SetServiceStatus(hStatus, &ServiceStatus);
+            request_stop();
+            return;
         default:
             break;
     }
     // Report current status
-    SetServiceStatus(hStatus, &ServiceStatus);
+    if (hStatus != (SERVICE_STATUS_HANDLE)0)
+    {
+        SetServiceStatus(hStatus, &ServiceStatus);
+    }
     return;
 }

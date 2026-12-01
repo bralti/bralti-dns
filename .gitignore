@@ -4,7 +4,13 @@
 *.tmp
 *.zip
 BraltiDNS_old*.exe
+build/
+dist/
 
 # Local configuration
 braltidns_config.ini
+
+# Agent skills & local workshop artifacts
+.agents/
+.workshop/
 

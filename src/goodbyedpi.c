@@ -6,7 +6,6 @@
 #include <stdlib.h>
 #include <stdbool.h>
 #include <ctype.h>
-#include <signal.h>
 #include <unistd.h>
 #include <string.h>
 #include <getopt.h>
@@ -26,7 +25,7 @@ WINSOCK_API_LINKAGE INT WSAAPI inet_pton(INT Family, LPCSTR pStringBuf, PVOID pA
 
 #define GOODBYEDPI_VERSION "v0.2.3rc3"
 
-#define die() do { sleep(20); exit(EXIT_FAILURE); } while (0)
+#define die() do { deinit_all(); fflush(stdout); fflush(stderr); exit(EXIT_FAILURE); } while (0)
 
 #define MAX_FILTERS 4
 
@@ -149,8 +148,8 @@ enum ERROR_CODE{
 };
 
 static int running_from_service = 0;
-static int exiting = 0;
-static HANDLE filters[MAX_FILTERS];
+static volatile int exiting = 0;
+static HANDLE filters[MAX_FILTERS] = {NULL};
 static int filter_num = 0;
 static const char http10_redirect_302[] = "HTTP/1.0 302 ";
 static const char http11_redirect_302[] = "HTTP/1.1 302 ";
@@ -359,16 +358,44 @@ static int deinit(HANDLE handle) {
     return FALSE;
 }
 
-void deinit_all() {
-    for (int i = 0; i < filter_num; i++) {
-        deinit(filters[i]);
+void deinit_all(void) {
+    int count = filter_num;
+    if (count > MAX_FILTERS) {
+        count = MAX_FILTERS;
+    }
+    for (int i = 0; i < count; i++) {
+        HANDLE handle = filters[i];
+        filters[i] = NULL;
+        if (handle != NULL) {
+            deinit(handle);
+        }
     }
 }
 
-static void sigint_handler(int sig __attribute__((unused))) {
+void request_stop(void) {
+    int count = filter_num;
     exiting = 1;
-    deinit_all();
-    exit(EXIT_SUCCESS);
+    if (count > MAX_FILTERS) {
+        count = MAX_FILTERS;
+    }
+    for (int i = 0; i < count; i++) {
+        HANDLE handle = filters[i];
+        if (handle != NULL && handle != INVALID_HANDLE_VALUE) {
+            WinDivertShutdown(handle, WINDIVERT_SHUTDOWN_BOTH);
+        }
+    }
+}
+
+static BOOL WINAPI console_ctrl_handler(DWORD ctrl_type) {
+    switch (ctrl_type) {
+        case CTRL_C_EVENT:
+        case CTRL_BREAK_EVENT:
+        case CTRL_CLOSE_EVENT:
+            request_stop();
+            return TRUE;
+        default:
+            return FALSE;
+    }
 }
 
 static void mix_case(char *pktdata, unsigned int pktlen) {
@@ -515,7 +542,7 @@ static void send_native_fragment(HANDLE w_filter, WINDIVERT_ADDRESS addr,
                         PWINDIVERT_IPHDR ppIpHdr, PWINDIVERT_IPV6HDR ppIpV6Hdr,
                         PWINDIVERT_TCPHDR ppTcpHdr,
                         unsigned int fragment_size, int step) {
-    char packet_bak[MAX_PACKET_SIZE];
+    static char packet_bak[MAX_PACKET_SIZE];
     memcpy(packet_bak, packet, packetLen);
     UINT orig_packetLen = packetLen;
 
@@ -588,9 +615,10 @@ int main(int argc, char *argv[]) {
     int sni_ok = 0;
     int opt;
     int packet_v4, packet_v6;
+    int consecutive_recv_errors = 0;
     HANDLE w_filter = NULL;
     WINDIVERT_ADDRESS addr;
-    char packet[MAX_PACKET_SIZE];
+    static char packet[MAX_PACKET_SIZE];
     PVOID packet_data;
     UINT packetLen;
     UINT packet_dataLen;
@@ -662,6 +690,9 @@ int main(int argc, char *argv[]) {
         running_from_service = 0;
     }
 
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+
     if (filter_string == NULL)
         filter_string = strdup(FILTER_STRING_TEMPLATE);
     if (filter_passive_string == NULL)
@@ -686,12 +717,12 @@ int main(int argc, char *argv[]) {
         if (inet_pton(AF_INET, "77.88.8.8", &dnsv4_addr) == 1) {
             do_dnsv4_redirect = 1;
             dnsv4_port = htons(1253);
-            add_filter_str(IPPROTO_UDP, 53);
-            add_filter_str(IPPROTO_UDP, 1253);
         }
         if (inet_pton(AF_INET6, "2a02:6b8::feed:0ff", dnsv6_addr.s6_addr) == 1) {
             do_dnsv6_redirect = 1;
             dnsv6_port = htons(1253);
+        }
+        if (do_dnsv4_redirect || do_dnsv6_redirect) {
             add_filter_str(IPPROTO_UDP, 53);
             add_filter_str(IPPROTO_UDP, 1253);
         }
@@ -1179,13 +1210,16 @@ int main(int argc, char *argv[]) {
     }
     if (debug_exit) {
         printf("Debug Exit\n");
+        deinit_all();
         exit(EXIT_SUCCESS);
     }
     printf("Filter activated, GoodbyeDPI is now running!\n");
-    signal(SIGINT, sigint_handler);
+    SetConsoleCtrlHandler(console_ctrl_handler, TRUE);
+    service_report_running();
 
-    while (1) {
+    while (!exiting) {
         if (WinDivertRecv(w_filter, packet, sizeof(packet), &packetLen, &addr)) {
+            consecutive_recv_errors = 0;
             debug("Got %s packet, len=%d!\n", addr.Outbound ? "outbound" : "inbound",
                    packetLen);
             should_reinject = 1;
@@ -1566,10 +1600,25 @@ int main(int argc, char *argv[]) {
             }
         }
         else {
-            // error, ignore
-            if (!exiting)
-                printf("Error receiving packet!\n");
-            break;
+            DWORD recv_err = GetLastError();
+            if (exiting) {
+                break;
+            }
+            if (recv_err == ERROR_INVALID_HANDLE || recv_err == ERROR_OPERATION_ABORTED) {
+                printf("Fatal error receiving packet (error %lu)!\n", (unsigned long)recv_err);
+                deinit_all();
+                return EXIT_FAILURE;
+            }
+            consecutive_recv_errors++;
+            printf("Error receiving packet (error %lu, attempt %d/10)!\n",
+                   (unsigned long)recv_err, consecutive_recv_errors);
+            if (consecutive_recv_errors >= 10) {
+                deinit_all();
+                return EXIT_FAILURE;
+            }
+            Sleep(100U);
         }
     }
+    deinit_all();
+    return 0;
 }
